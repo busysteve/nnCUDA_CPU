@@ -17,6 +17,7 @@ struct MaxPool2d::Impl {
 
 MaxPool2d::MaxPool2d(Context& ctx, int kernel, int stride)
     : ctx_(&ctx), kernel_(kernel), stride_(stride), impl_(std::make_unique<Impl>()) {
+  place_ = Place::Cuda;
   conv_out_size(kernel, kernel, stride, 0);
   impl_->pool.set_max(kernel, stride);
 }

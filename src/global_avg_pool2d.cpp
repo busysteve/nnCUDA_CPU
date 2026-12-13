@@ -14,7 +14,9 @@ struct GlobalAvgPool2d::Impl {
   PoolDesc pool;
 };
 
-GlobalAvgPool2d::GlobalAvgPool2d(Context& ctx) : ctx_(&ctx), impl_(std::make_unique<Impl>()) {}
+GlobalAvgPool2d::GlobalAvgPool2d(Context& ctx) : ctx_(&ctx), impl_(std::make_unique<Impl>()) {
+  place_ = Place::Cuda;
+}
 
 GlobalAvgPool2d::~GlobalAvgPool2d() = default;
 

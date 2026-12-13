@@ -37,4 +37,11 @@ const Tensor& Flatten::backward(const Tensor& grad_output) {
   return *grad_input_;
 }
 
+void Flatten::set_place(Place place) {
+  if (place_ == place) return;
+  Layer::set_place(place);
+  output_.reset();
+  grad_input_.reset();
+}
+
 }  // namespace nn

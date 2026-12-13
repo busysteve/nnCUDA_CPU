@@ -2,6 +2,9 @@
 
 #include "nn/error.hpp"
 #include "nn/place.hpp"
+#include "placement_plan.hpp"
+
+#include <algorithm>
 
 namespace nn {
 namespace {
@@ -24,7 +27,12 @@ Network::Network(Context& ctx, Family family, std::vector<std::unique_ptr<Layer>
                  std::variant<MlpConfig, ConvConfig, ResNetConfig, ConvResNetConfig, RnnConfig,
                               TransformerConfig> config)
     : ctx_(&ctx), family_(family), layers_(std::move(layers)), config_(std::move(config)) {
-  cuda_layers_ = static_cast<int>(layers_.size());
+  int leading_cuda = 0;
+  for (const std::unique_ptr<Layer>& layer : layers_) {
+    if (layer->place() == Place::Cuda) ++leading_cuda;
+    else break;
+  }
+  cuda_layers_ = leading_cuda;
 }
 
 const Tensor& Network::forward(const Tensor& input) {
@@ -61,9 +69,65 @@ void Network::set_cuda_layers(int count) {
   for (size_t i = 0; i < layers_.size(); ++i) {
     layers_[i]->set_place(i < static_cast<size_t>(count) ? Place::Cuda : Place::Cpu);
   }
+  if (count < cuda_layers_) ctx_->release_scratch();
   cuda_layers_ = count;
   hop_.reset();
   grad_hop_.reset();
+}
+
+int Network::auto_split(bool for_training) {
+  std::vector<LayerCost> costs;
+  costs.reserve(layers_.size());
+  size_t current_cuda_param_bytes = 0;
+  for (const std::unique_ptr<Layer>& layer : layers_) {
+    LayerCost cost;
+    cost.cpu_supported = layer->cpu_supported();
+    for (const NamedParam& p : layer->parameters()) {
+      const size_t n = static_cast<size_t>(p.value->numel());
+      cost.params += n;
+      cost.largest_weight_numel = std::max(cost.largest_weight_numel, n);
+      if (p.value->place() == Place::Cuda) current_cuda_param_bytes += p.value->bytes();
+      if (p.grad && !p.grad->is_lazy_zero() && p.grad->place() == Place::Cuda) {
+        current_cuda_param_bytes += p.grad->bytes();
+      }
+    }
+    costs.push_back(cost);
+  }
+  const int total = static_cast<int>(costs.size());
+  int min_cuda = 0;
+  for (int i = 0; i < total; ++i) {
+    if (!costs[static_cast<size_t>(i)].cpu_supported) min_cuda = i + 1;
+  }
+  int target = total;
+  if (ctx_->cuda_layers_override() >= 0) {
+    target = std::max(min_cuda, std::min(ctx_->cuda_layers_override(), total));
+  } else {
+    const BudgetMode mode = for_training ? BudgetMode::TrainAdamW : BudgetMode::Inference;
+    const size_t bpp = bytes_per_param(mode);
+    const size_t budget = ctx_->available_cuda_bytes() + current_cuda_param_bytes;
+    size_t used = 0;
+    size_t arena = 0;
+    target = min_cuda;
+    for (int i = 0; i < total; ++i) {
+      const LayerCost& c = costs[static_cast<size_t>(i)];
+      const size_t next_used = used + c.params * bpp;
+      const size_t next_arena = std::max(arena, bf16_stage_bytes(*ctx_, c.largest_weight_numel));
+      if (i < min_cuda) {
+        used = next_used;
+        arena = next_arena;
+        continue;
+      }
+      if (next_used + next_arena <= budget) {
+        used = next_used;
+        arena = next_arena;
+        target = i + 1;
+      } else {
+        break;
+      }
+    }
+  }
+  set_cuda_layers(target);
+  return target;
 }
 
 void Network::zero_grad() {

@@ -1,7 +1,9 @@
 #include "activate.hpp"
 
 #include "check.hpp"
+#include "gemm_cpu.hpp"
 #include "host/activate_host.hpp"
+#include "nn/error.hpp"
 #include "nn/place.hpp"
 #include "context_impl.hpp"
 
@@ -62,7 +64,42 @@ __global__ void bias_grad_bf16_kernel(const uint16_t* grad_y, float* grad_bias, 
   if (threadIdx.x == 0) grad_bias[col] += buffer[0];
 }
 
-void* bump(std::vector<ArenaBlock>& blocks, size_t bytes) {
+__global__ void matvec_bf16_f32_kernel(float* __restrict__ y, const float* __restrict__ x,
+                                       const uint16_t* __restrict__ w, int N, int K, float alpha,
+                                       float beta) {
+  const int row =
+      static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.y) + static_cast<int>(threadIdx.y);
+  if (row >= N) return;
+  const uint16_t* w_row = w + static_cast<int64_t>(row) * K;
+  float sum = 0.f;
+  int k = static_cast<int>(threadIdx.x);
+  if ((K & 3) == 0 && (reinterpret_cast<uintptr_t>(w_row) & 7u) == 0 &&
+      (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+    const uint2* w4 = reinterpret_cast<const uint2*>(w_row);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const int k4 = K >> 2;
+    for (int i = k; i < k4; i += 32) {
+      const uint2 wb = w4[i];
+      const float4 xv = x4[i];
+      sum += dev_bf16_to_f32(static_cast<uint16_t>(wb.x & 0xffffu)) * xv.x;
+      sum += dev_bf16_to_f32(static_cast<uint16_t>(wb.x >> 16)) * xv.y;
+      sum += dev_bf16_to_f32(static_cast<uint16_t>(wb.y & 0xffffu)) * xv.z;
+      sum += dev_bf16_to_f32(static_cast<uint16_t>(wb.y >> 16)) * xv.w;
+    }
+  } else {
+    for (; k < K; k += 32) {
+      sum += dev_bf16_to_f32(w_row[k]) * x[k];
+    }
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+  }
+  if (threadIdx.x == 0) {
+    y[row] = (beta == 0.f) ? (alpha * sum) : (alpha * sum + beta * y[row]);
+  }
+}
+
+void* bump(Context& ctx, std::vector<ArenaBlock>& blocks, size_t bytes) {
   const size_t align = 256;
   const size_t need = (bytes + align - 1) & ~(align - 1);
   if (need == 0) return nullptr;
@@ -73,11 +110,40 @@ void* bump(std::vector<ArenaBlock>& blocks, size_t bytes) {
       return ptr;
     }
   }
+  // Reclaim any completely unused smaller blocks before allocating a larger one
+  // so scratch VRAM does not grow unboundedly across layers of different widths.
+  auto& counter = ContextAccess::get(ctx).cuda_allocated_bytes;
+  size_t write_idx = 0;
+  bool synced = false;
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    if (blocks[i].used == 0) {
+      if (!synced) {
+        ctx.synchronize();
+        synced = true;
+      }
+      cudaFree(blocks[i].ptr);
+      size_t cur = counter.load(std::memory_order_relaxed);
+      while (cur > 0) {
+        const size_t next = cur > blocks[i].bytes ? cur - blocks[i].bytes : 0;
+        if (counter.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+      }
+    } else {
+      blocks[write_idx++] = blocks[i];
+    }
+  }
+  blocks.resize(write_idx);
+
   size_t cap = 1u << 20;
-  if (!blocks.empty() && blocks.back().bytes > cap) cap = blocks.back().bytes * 2;
-  if (cap < need) cap = need;
+  if (!blocks.empty() && blocks.back().bytes > cap) {
+    cap = std::min(blocks.back().bytes * 2, blocks.back().bytes + (32u << 20));
+  }
+  if (cap < need) {
+    const size_t mb = 1u << 20;
+    cap = (need + mb - 1) & ~(mb - 1);
+  }
   ArenaBlock block;
   check_cuda(cudaMalloc(&block.ptr, cap), "cudaMalloc");
+  counter.fetch_add(cap, std::memory_order_relaxed);
   block.bytes = cap;
   block.used = need;
   void* ptr = block.ptr;
@@ -117,7 +183,7 @@ void arena_reset(Context& ctx) {
 float* arena_f32(Context& ctx, int64_t n) {
   if (active_place() == Place::Cpu) return hostkern::arena_f32(ctx, n);
   if (n <= 0) return nullptr;
-  return static_cast<float*>(bump(ContextAccess::get(ctx).f32_arena, static_cast<size_t>(n) * sizeof(float)));
+  return static_cast<float*>(bump(ctx, ContextAccess::get(ctx).f32_arena, static_cast<size_t>(n) * sizeof(float)));
 }
 
 void zero_f32(Context& ctx, float* dst, int64_t n) {
@@ -134,7 +200,7 @@ uint16_t* arena_bf16(Context& ctx, int64_t n) {
   if (active_place() == Place::Cpu) return hostkern::arena_bf16(ctx, n);
   if (n <= 0) return nullptr;
   return static_cast<uint16_t*>(
-      bump(ContextAccess::get(ctx).bf16_arena, static_cast<size_t>(n) * sizeof(uint16_t)));
+      bump(ctx, ContextAccess::get(ctx).bf16_arena, static_cast<size_t>(n) * sizeof(uint16_t)));
 }
 
 void cast_f32_to_bf16(Context& ctx, uint16_t* dst, const float* src, int64_t n) {
@@ -238,6 +304,60 @@ void launch_bias_grad_bf16(Context& ctx, const uint16_t* grad_y, float* grad_bia
   if (cols <= 0) return;
   bias_grad_bf16_kernel<<<cols, 256, 0, stream_of(ctx)>>>(grad_y, grad_bias, rows, cols);
   check_cuda(cudaGetLastError(), "bias_grad_bf16");
+}
+
+void matmul_nt(Context& ctx, const Tensor& x, const Tensor& w, Tensor& y, int M, int N, int K,
+               int64_t row_offset, float alpha, float beta) {
+  if (M < 1 || N < 1 || K < 1) throw Error("matmul_nt shape");
+  if (x.dtype() != DType::Float32 || y.dtype() != DType::Float32) throw Error("matmul_nt dtype");
+  if (&x.context() != &ctx || &w.context() != &ctx || &y.context() != &ctx) {
+    throw Error("matmul_nt context");
+  }
+  if (x.place() != w.place() || y.place() != w.place()) throw Error("matmul_nt place");
+  const int64_t x_need = static_cast<int64_t>(M) * K;
+  const int64_t y_need = static_cast<int64_t>(M) * N;
+  if (x.numel() < x_need || y.numel() < y_need) throw Error("matmul_nt buffer too small");
+  if (w.numel() % K != 0) throw Error("matmul_nt weight shape");
+  const int64_t total_rows = w.numel() / K;
+  if (row_offset < 0 || row_offset + N > total_rows) throw Error("matmul_nt row_offset out of range");
+  const int64_t w_elem_offset = row_offset * static_cast<int64_t>(K);
+
+  bind_device(ctx, w.place());
+  if (w.place() == Place::Cpu) {
+    if (w.dtype() == DType::BFloat16) {
+      arena_reset(ctx);
+      uint16_t* x_bf = arena_bf16(ctx, x_need);
+      cast_f32_to_bf16(ctx, x_bf, x.data(), x_need);
+      gemm_nt_bf16(ctx, y.data(), false, x_bf, w.bf16_data() + w_elem_offset, M, N, K, 1, N, K, K,
+                   y_need, x_need, static_cast<int64_t>(N) * K, alpha, beta);
+    } else {
+      gemm_f32(ctx, false, true, M, N, K, alpha, x.data(), K, w.data() + w_elem_offset, K, beta,
+               y.data(), N);
+    }
+    return;
+  }
+
+  if (w.dtype() == DType::BFloat16) {
+    if (M == 1) {
+      const dim3 block(32, 4);
+      const int grid = (N + 3) / 4;
+      matvec_bf16_f32_kernel<<<grid, block, 0, stream_of(ctx)>>>(
+          y.data(), x.data(), w.bf16_data() + w_elem_offset, N, K, alpha, beta);
+      check_cuda(cudaGetLastError(), "matvec_bf16_f32_kernel");
+      return;
+    }
+    arena_reset(ctx);
+    uint16_t* x_bf = arena_bf16(ctx, x_need);
+    cast_f32_to_bf16(ctx, x_bf, x.data(), x_need);
+    gemm_nt_bf16(ctx, y.data(), false, x_bf, w.bf16_data() + w_elem_offset, M, N, K, 1, N, K, K,
+                 y_need, x_need, static_cast<int64_t>(N) * K, alpha, beta);
+    return;
+  }
+
+  check_cublas(cublasGemmEx(cublas_of(ctx), CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                            w.data() + w_elem_offset, CUDA_R_32F, K, x.data(), CUDA_R_32F, K, &beta,
+                            y.data(), CUDA_R_32F, N, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
+               "cublasGemmEx");
 }
 
 }  // namespace nn

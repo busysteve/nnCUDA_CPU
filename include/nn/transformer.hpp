@@ -48,6 +48,11 @@ class Transformer {
   const Network& network() const;
   void set_cuda_layers(int count);
   int cuda_layers() const;
+  Place embedding_place() const;
+  void set_embedding_place(Place place);
+  // Automatically splits embeddings and trunk layers GPU-first, CPU-second to fit available VRAM.
+  // Returns the resulting cuda_layers().
+  int auto_split(bool for_training = false);
 
   void save(const std::filesystem::path& path, const Sgd* optimizer) const;
   void save(const std::filesystem::path& path, const AdamW* optimizer) const;
@@ -67,6 +72,8 @@ class Transformer {
   static Loaded load(Context& ctx, const std::filesystem::path& path, LoadMode mode);
 
  private:
+  Transformer(Context& ctx, const TransformerConfig& config, uint32_t seed, Place embedding_place,
+              int cuda_layers);
   Context* ctx_ = nullptr;
   const Tensor& forward_tokens(const IndexTensor& tokens, const IndexTensor* type_ids);
 
@@ -82,6 +89,8 @@ class Transformer {
   // Full-sequence embedded_ stays (N, T, D). A decode step must not resize it.
   std::optional<Tensor> embedded_step_;
   std::optional<Tensor> embedded_step_pair_;
+  std::optional<Tensor> step_hop_;
+  std::optional<Tensor> emb_grad_hop_;
   std::optional<IndexTensor> pos_ids_;
   std::optional<IndexTensor> pos_step_ids_;
   std::optional<IndexTensor> type_zero_;

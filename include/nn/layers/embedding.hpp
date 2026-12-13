@@ -16,7 +16,7 @@ class Embedding : public Layer {
   const Tensor& backward(const Tensor& grad_output) override;
   std::vector<NamedParam> parameters() const override;
   void zero_grad() override;
-  bool cpu_supported() const override { return false; }
+  bool cpu_supported() const override { return true; }
   void set_place(Place place) override;
 
  private:
@@ -26,6 +26,7 @@ class Embedding : public Layer {
   Tensor weight_;
   Tensor grad_weight_;
   std::optional<IndexTensor> cache_indices_;
+  std::vector<int64_t> host_cache_indices_;
   std::optional<Tensor> output_;
   std::optional<Tensor> grad_input_;
 };

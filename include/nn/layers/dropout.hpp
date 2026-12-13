@@ -15,6 +15,7 @@ class Dropout : public Layer {
   std::vector<NamedParam> parameters() const override;
   void zero_grad() override;
   void set_training(bool training) override;
+  void set_place(Place place) override;
 
  private:
   Context* ctx_;

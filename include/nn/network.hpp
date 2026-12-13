@@ -45,6 +45,9 @@ class Network {
   // First `count` top-level layers stay on CUDA. The rest move to CPU.
   // `count == layer_count()` is all CUDA. 0 is all CPU.
   void set_cuda_layers(int count);
+  // Automatically places as many leading layers as fit in available GPU memory
+  // and moves the remaining suffix layers to CPU. Returns the resulting cuda_layers().
+  int auto_split(bool for_training = false);
   const std::variant<MlpConfig, ConvConfig, ResNetConfig, ConvResNetConfig, RnnConfig, TransformerConfig>& config() const {
     return config_;
   }

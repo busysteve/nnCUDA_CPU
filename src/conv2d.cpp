@@ -38,20 +38,19 @@ Conv2d::Conv2d(Context& ctx, int in_channels, int out_channels, int kernel, int 
       stride_(stride),
       pad_(pad),
       use_bias_(use_bias),
-      weight_(ctx, {out_channels, in_channels, kernel, kernel}),
-      grad_weight_(ctx, {out_channels, in_channels, kernel, kernel}),
+      weight_(ctx, {out_channels, in_channels, kernel, kernel}, DType::Float32, Place::Cuda),
+      grad_weight_(Tensor::lazy_zero(ctx, {out_channels, in_channels, kernel, kernel}, DType::Float32, Place::Cuda)),
       impl_(std::make_unique<Impl>()) {
+  place_ = Place::Cuda;
   if (in_channels < 1 || out_channels < 1) throw Error("Conv2d channels");
   conv_out_size(1 + kernel, kernel, stride, pad);
   impl_->filter.set(out_channels, in_channels, kernel);
   impl_->conv.set(pad, stride);
   kaiming_normal(weight_, in_channels * kernel * kernel, rng);
-  grad_weight_.zero();
   if (use_bias_) {
-    bias_.emplace(ctx, std::vector<int>{out_channels});
-    grad_bias_.emplace(ctx, std::vector<int>{out_channels});
+    bias_.emplace(ctx, std::vector<int>{out_channels}, DType::Float32, Place::Cuda);
+    grad_bias_.emplace(Tensor::lazy_zero(ctx, std::vector<int>{out_channels}, DType::Float32, Place::Cuda));
     bias_->zero();
-    grad_bias_->zero();
     impl_->bias_desc.set4(1, out_channels, 1, 1);
   }
 }

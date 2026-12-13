@@ -13,6 +13,7 @@ class SwiGLU : public Layer {
   const Tensor& backward(const Tensor& grad_output) override;
   std::vector<NamedParam> parameters() const override;
   void zero_grad() override;
+  void set_place(Place place) override;
 
  private:
   Context* ctx_;

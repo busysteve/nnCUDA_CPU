@@ -33,15 +33,13 @@ Linear::Linear(Context& ctx, int in_features, int out_features, bool use_bias, s
       out_features_(out_features),
       use_bias_(use_bias),
       weight_(ctx, {out_features, in_features}),
-      grad_weight_(ctx, {out_features, in_features}) {
+      grad_weight_(Tensor::lazy_zero(ctx, {out_features, in_features})) {
   if (in_features < 1 || out_features < 1) throw Error("Linear size");
   kaiming_normal(weight_, in_features, rng);
-  grad_weight_.zero();
   if (use_bias_) {
     bias_.emplace(ctx, std::vector<int>{out_features});
-    grad_bias_.emplace(ctx, std::vector<int>{out_features});
+    grad_bias_.emplace(Tensor::lazy_zero(ctx, std::vector<int>{out_features}));
     bias_->zero();
-    grad_bias_->zero();
   }
 }
 

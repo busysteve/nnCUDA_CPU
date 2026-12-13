@@ -32,13 +32,22 @@ This machine's RTX 2060 is compute capability 7.5. Pass `-DCMAKE_CUDA_ARCHITECTU
 
 ## Layer placement
 
-Every layer starts on CUDA. `Network::set_cuda_layers(count)` keeps the first `count` top-level layers on CUDA and moves the rest to the CPU. `count == layer_count()` leaves the network on CUDA. `0` moves every layer that can run on the CPU. A count outside `0 .. layer_count()` throws `cuda layers`.
+`nnCUDA_CPU` is GPU-first, CPU-second by default. When a `Network` or `Transformer` is built or loaded from a checkpoint, `Context` checks available GPU memory (free VRAM minus reserve headroom, and any explicit `set_cuda_memory_limit`) and places as many leading layers as fit on CUDA, constructing the remaining suffix layers directly on CPU memory without ever allocating them on the GPU. Small models stay 100% on CUDA; large models automatically spill overflow layers onto CPU RAM.
 
-`Conv2d`, `MaxPool2d`, `BatchNorm2d`, `GlobalAvgPool2d`, `ResidualBlock`, and `Embedding` throw `cpu place` if a split would move them, and nothing is moved. A conv trunk can still keep those layers on CUDA and put the fully connected suffix on the CPU. `Transformer` embeddings stay on CUDA. `Transformer::set_cuda_layers` applies to the trunk: the blocks, the final norm, and `lm_head`.
+`Network::set_cuda_layers(count)` and `Transformer::set_cuda_layers(count)` override placement manually: the first `count` top-level layers stay on CUDA and the rest move to the CPU. `count == layer_count()` leaves every layer on CUDA. `0` moves every CPU-supported layer (and `Transformer` embeddings) to the CPU. A count outside `0 .. layer_count()` throws `cuda layers`. `Network::auto_split(for_training)` and `Transformer::auto_split(for_training)` re-run GPU-first, CPU-second placement on an existing model. `Transformer::embedding_place()` and `Transformer::set_embedding_place(Place)` inspect or move `tok_emb`, `pos_emb`, and `type_emb`.
 
-Forward and backward copy one boundary tensor when two adjacent layers sit on different places. Call `set_cuda_layers` before constructing `Sgd` or `AdamW`. `step()` moves momentum and Adam moments onto the parameter's place when the optimizer was built earlier. A KV cache built before the split is still on CUDA; call `reset_cache` or `reset_generate_state` after the split.
+`Conv2d`, `MaxPool2d`, `BatchNorm2d`, `GlobalAvgPool2d`, and `ResidualBlock` throw `cpu place` if a split would move them, and nothing is moved. `Embedding`, `Linear`, `LayerNorm`, `RMSNorm`, `MultiHeadAttention`, `TransformerBlock`, `RNN`, `ReLU`, `GELU`, `SwiGLU`, `Dropout`, `Flatten`, and `LastStep` all run on both CUDA and CPU.
 
-Checkpoints do not store placement. A load leaves every layer on CUDA. Call `set_cuda_layers` again after `load`. `NN_NUM_THREADS` sizes the CPU pool. The default is `hardware_concurrency`. A `Context` still opens CUDA, including when every layer runs on the CPU.
+Forward, backward, `prefill`, and `decode_step` automatically stage boundary tensors across CUDA and CPU whenever adjacent layers sit on different places. Parameter gradient tensors use lazy-zero storage so inference does not consume GPU or CPU memory for unused gradients. Checkpoints stream directly from/to disk without buffering the full file in RAM, and `load` computes the GPU/CPU split before constructing layers. Call `set_cuda_layers` before constructing `Sgd` or `AdamW` when overriding manually; `step()` also migrates moments if a split happens later. `decode_step` keeps KV caches aligned with each block's place, and `reset_generate_state` allocates each block's KV cache directly on that block's place.
+
+Environment variables read by `Context`:
+- `NN_NUM_THREADS`: sizes the CPU thread pool (default `hardware_concurrency`).
+- `NN_CUDA_LAYERS`: `auto` (default) or an explicit CUDA layer count (`0` for all CPU).
+- `NN_CUDA_MEMORY_LIMIT_MB`: optional cap on CUDA memory in MiB (`0` forces CPU-only).
+- `NN_CUDA_RESERVE_MB`: VRAM headroom kept free for activations, KV cache, and CUDA workspaces (default ~15% of total VRAM, at least 512 MiB).
+- `NN_AUTO_SPLIT`: `1` (default) or `0` to disable automatic splitting.
+
+A `Context` still opens CUDA, including when every layer runs on the CPU.
 
 ## Layout
 

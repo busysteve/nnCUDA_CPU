@@ -16,20 +16,19 @@ struct BatchNorm2d::Impl {
 BatchNorm2d::BatchNorm2d(Context& ctx, int channels)
     : ctx_(&ctx),
       channels_(channels),
-      weight_(ctx, {channels}),
-      grad_weight_(ctx, {channels}),
-      bias_(ctx, {channels}),
-      grad_bias_(ctx, {channels}),
-      running_mean_(ctx, {channels}),
-      running_var_(ctx, {channels}),
-      saved_mean_(ctx, {channels}),
-      saved_inv_variance_(ctx, {channels}),
+      weight_(ctx, {channels}, DType::Float32, Place::Cuda),
+      grad_weight_(Tensor::lazy_zero(ctx, {channels}, DType::Float32, Place::Cuda)),
+      bias_(ctx, {channels}, DType::Float32, Place::Cuda),
+      grad_bias_(Tensor::lazy_zero(ctx, {channels}, DType::Float32, Place::Cuda)),
+      running_mean_(ctx, {channels}, DType::Float32, Place::Cuda),
+      running_var_(ctx, {channels}, DType::Float32, Place::Cuda),
+      saved_mean_(ctx, {channels}, DType::Float32, Place::Cuda),
+      saved_inv_variance_(ctx, {channels}, DType::Float32, Place::Cuda),
       impl_(std::make_unique<Impl>()) {
+  place_ = Place::Cuda;
   if (channels < 1) throw Error("BatchNorm2d channels");
   weight_.fill(1.f);
   bias_.zero();
-  grad_weight_.zero();
-  grad_bias_.zero();
   running_mean_.zero();
   running_var_.fill(1.f);
   saved_mean_.zero();

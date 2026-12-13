@@ -89,4 +89,12 @@ const Tensor& SwiGLU::backward(const Tensor& grad_output) {
   return *grad_input_;
 }
 
+void SwiGLU::set_place(Place place) {
+  if (place_ == place) return;
+  Layer::set_place(place);
+  cache_x_.reset();
+  output_.reset();
+  grad_input_.reset();
+}
+
 }  // namespace nn

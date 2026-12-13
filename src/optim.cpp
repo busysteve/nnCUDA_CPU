@@ -111,14 +111,14 @@ float clip_grad_norm(const std::vector<NamedParam>& params, float max_norm) {
   if (params.empty()) return 0.f;
   double sum_sq = 0.0;
   for (const NamedParam& param : params) {
-    if (!param.grad) continue;
+    if (!param.grad || param.grad->is_lazy_zero()) continue;
     bind_device(param.grad->context(), param.grad->place());
     sum_sq += launch_sum_squares(stream_of(param.grad->context()), param.grad->data(), param.grad->numel());
   }
   const float total = static_cast<float>(std::sqrt(sum_sq));
   const float scale = std::min(1.f, max_norm / (total + 1e-6f));
   for (const NamedParam& param : params) {
-    if (!param.grad) continue;
+    if (!param.grad || param.grad->is_lazy_zero()) continue;
     bind_device(param.grad->context(), param.grad->place());
     launch_scale(stream_of(param.grad->context()), param.grad->data(), param.grad->numel(), scale);
   }

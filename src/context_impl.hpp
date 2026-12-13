@@ -8,6 +8,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -28,6 +29,12 @@ struct Context::Impl {
   std::vector<ArenaBlock> bf16_arena;
   std::vector<ArenaBlock> cpu_f32_arena;
   std::vector<ArenaBlock> cpu_bf16_arena;
+  std::atomic<size_t> cuda_allocated_bytes{0};
+  size_t cuda_memory_limit = 0;
+  size_t cuda_memory_reserve = 0;
+  bool auto_split = true;
+  int cuda_layers_override = -1;
+  bool training_budget = false;
 };
 
 struct ContextAccess {

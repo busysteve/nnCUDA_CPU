@@ -7,7 +7,9 @@
 #include "nn/error.hpp"
 #include "nn/init.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace nn {
@@ -63,9 +65,8 @@ Embedding::Embedding(Context& ctx, int num_embeddings, int embedding_dim, std::m
       num_embeddings_(num_embeddings),
       embedding_dim_(embedding_dim),
       weight_(ctx, embedding_weight_shape(num_embeddings, embedding_dim)),
-      grad_weight_(ctx, {num_embeddings, embedding_dim}) {
+      grad_weight_(Tensor::lazy_zero(ctx, {num_embeddings, embedding_dim})) {
   normal_(weight_, 0.f, 0.02f, rng);
-  grad_weight_.zero();
 }
 
 std::vector<NamedParam> Embedding::parameters() const {
@@ -86,6 +87,37 @@ const Tensor& Embedding::forward_indices(const IndexTensor& indices) {
   for (int64_t id : host) {
     if (id < 0 || id >= static_cast<int64_t>(num_embeddings_)) throw Error("index out of range");
   }
+  std::vector<int> out_shape = indices.shape();
+  out_shape.push_back(embedding_dim_);
+  ensure_activation(output_, *ctx_, out_shape);
+
+  if (place_ == Place::Cpu) {
+    host_cache_indices_ = host;
+    const int64_t rows = static_cast<int64_t>(host_cache_indices_.size());
+    const float* w = weight_.data();
+    const int dim = embedding_dim_;
+    const int64_t grain = std::max<int64_t>(1, 4096 / std::max(dim, 1));
+    if (output_->dtype() == DType::BFloat16) {
+      uint16_t* dst = output_->bf16_data();
+      pool_of(*ctx_).parallel_for(rows, grain, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+          const float* src = w + host_cache_indices_[static_cast<size_t>(r)] * static_cast<int64_t>(dim);
+          uint16_t* out = dst + r * static_cast<int64_t>(dim);
+          for (int c = 0; c < dim; ++c) out[c] = f32_to_bf16(src[c]);
+        }
+      });
+    } else {
+      float* dst = output_->data();
+      pool_of(*ctx_).parallel_for(rows, grain, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+          const float* src = w + host_cache_indices_[static_cast<size_t>(r)] * static_cast<int64_t>(dim);
+          std::memcpy(dst + r * static_cast<int64_t>(dim), src, static_cast<size_t>(dim) * sizeof(float));
+        }
+      });
+    }
+    return *output_;
+  }
+
   if (!cache_indices_ || cache_indices_->shape() != indices.shape()) {
     cache_indices_.emplace(*ctx_, indices.shape());
   }
@@ -93,9 +125,6 @@ const Tensor& Embedding::forward_indices(const IndexTensor& indices) {
   // copy_from_host is async; the local buffer has to stay alive until it finishes.
   ctx_->synchronize();
 
-  std::vector<int> out_shape = indices.shape();
-  out_shape.push_back(embedding_dim_);
-  ensure_activation(output_, *ctx_, out_shape);
   const int64_t rows = cache_indices_->numel();
   const int64_t n = rows * static_cast<int64_t>(embedding_dim_);
   if (output_->dtype() == DType::BFloat16) {
@@ -115,6 +144,34 @@ const Tensor& Embedding::forward_indices(const IndexTensor& indices) {
 
 const Tensor& Embedding::backward(const Tensor& grad_output) {
   bind_device(*ctx_, place_);
+  if (place_ == Place::Cpu) {
+    if (host_cache_indices_.empty() || !output_) throw Error("Embedding backward without forward");
+    if (grad_output.shape() != output_->shape()) throw Error("Embedding backward shape");
+    const int64_t rows = static_cast<int64_t>(host_cache_indices_.size());
+    const int dim = embedding_dim_;
+    float* gw = grad_weight_.data();
+    const float* dy = nullptr;
+    if (grad_output.dtype() == DType::BFloat16) {
+      arena_reset(*ctx_);
+      dy = stage_f32(*ctx_, grad_output);
+    } else {
+      dy = grad_output.data();
+    }
+    // Parallelize across the feature axis so duplicate row indices never race.
+    const int64_t grain = std::max<int64_t>(64, 4096 / std::max<int64_t>(rows, 1));
+    pool_of(*ctx_).parallel_for(dim, grain, [&](int64_t c0, int64_t c1) {
+      for (int64_t r = 0; r < rows; ++r) {
+        const int64_t id = host_cache_indices_[static_cast<size_t>(r)];
+        float* dst = gw + id * static_cast<int64_t>(dim);
+        const float* src = dy + r * static_cast<int64_t>(dim);
+        for (int64_t c = c0; c < c1; ++c) dst[c] += src[c];
+      }
+    });
+    ensure_activation(grad_input_, *ctx_, grad_output.shape());
+    grad_input_->zero();
+    return *grad_input_;
+  }
+
   if (!cache_indices_ || !output_) throw Error("Embedding backward without forward");
   if (grad_output.shape() != output_->shape()) throw Error("Embedding backward shape");
   const int64_t rows = cache_indices_->numel();
@@ -135,10 +192,15 @@ const Tensor& Embedding::backward(const Tensor& grad_output) {
   return *grad_input_;
 }
 
-
 void Embedding::set_place(Place place) {
-  if (place == Place::Cpu) throw Error("cpu place");
+  if (place_ == place) return;
   Layer::set_place(place);
+  weight_.migrate(place);
+  grad_weight_.migrate(place);
+  cache_indices_.reset();
+  host_cache_indices_.clear();
+  output_.reset();
+  grad_input_.reset();
 }
 
 }  // namespace nn

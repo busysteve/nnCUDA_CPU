@@ -56,4 +56,11 @@ const Tensor& LastStep::backward(const Tensor& grad_output) {
   return *grad_input_;
 }
 
+void LastStep::set_place(Place place) {
+  if (place_ == place) return;
+  Layer::set_place(place);
+  output_.reset();
+  grad_input_.reset();
+}
+
 }  // namespace nn

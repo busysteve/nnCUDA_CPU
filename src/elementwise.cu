@@ -187,6 +187,8 @@ void launch_mul(cudaStream_t stream, float* y, const float* a, const float* b, i
 }
 
 void Tensor::scale(float factor) {
+  if (is_lazy_zero()) return;
+  bind_device(*ctx_, place_);
   if (place_ == Place::Cpu) {
     if (dtype_ == DType::Float32) {
       float* ptr = data();

@@ -60,21 +60,17 @@ RNN::RNN(Context& ctx, int input_size, int hidden_size, std::mt19937& rng)
       input_size_(input_size),
       hidden_size_(hidden_size),
       weight_ih_(require_rnn_size(ctx, input_size, hidden_size), {hidden_size, input_size}),
-      grad_weight_ih_(ctx, {hidden_size, input_size}),
+      grad_weight_ih_(Tensor::lazy_zero(ctx, {hidden_size, input_size})),
       weight_hh_(ctx, {hidden_size, hidden_size}),
-      grad_weight_hh_(ctx, {hidden_size, hidden_size}),
+      grad_weight_hh_(Tensor::lazy_zero(ctx, {hidden_size, hidden_size})),
       bias_ih_(ctx, {hidden_size}),
-      grad_bias_ih_(ctx, {hidden_size}),
+      grad_bias_ih_(Tensor::lazy_zero(ctx, {hidden_size})),
       bias_hh_(ctx, {hidden_size}),
-      grad_bias_hh_(ctx, {hidden_size}) {
+      grad_bias_hh_(Tensor::lazy_zero(ctx, {hidden_size})) {
   kaiming_normal(weight_ih_, input_size_, rng);
   kaiming_normal(weight_hh_, hidden_size_, rng);
   bias_ih_.zero();
   bias_hh_.zero();
-  grad_weight_ih_.zero();
-  grad_weight_hh_.zero();
-  grad_bias_ih_.zero();
-  grad_bias_hh_.zero();
 }
 
 std::vector<NamedParam> RNN::parameters() const {

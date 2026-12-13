@@ -1,13 +1,17 @@
 #include "nn/builders.hpp"
 #include "nn/error.hpp"
+#include "nn/place.hpp"
 #include "nn/transformer.hpp"
+#include "place_internal.hpp"
+#include "placement_plan.hpp"
 
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
-#include <fstream>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -30,142 +34,338 @@ constexpr uint32_t kKindSgd = 1u;
 constexpr uint32_t kKindAdamW = 2u;
 constexpr uint32_t kFloat32 = 1u;
 
-class ByteWriter {
- public:
-  void u32(uint32_t value) {
-    bytes_.push_back(static_cast<uint8_t>(value));
-    bytes_.push_back(static_cast<uint8_t>(value >> 8));
-    bytes_.push_back(static_cast<uint8_t>(value >> 16));
-    bytes_.push_back(static_cast<uint8_t>(value >> 24));
+constexpr size_t kWriteBufferBytes = 4u << 20;
+constexpr size_t kReadBufferBytes = 64u << 10;
+
+bool host_is_little_endian() {
+  const uint32_t v = 1u;
+  uint8_t b = 0;
+  std::memcpy(&b, &v, 1);
+  return b == 1u;
+}
+
+void write_all(int fd, const uint8_t* data, size_t n) {
+  while (n > 0) {
+    const ssize_t wrote = ::write(fd, data, n);
+    if (wrote < 0) {
+      if (errno == EINTR) continue;
+      throw Error(std::string("checkpoint write: ") + std::strerror(errno));
+    }
+    data += wrote;
+    n -= static_cast<size_t>(wrote);
   }
+}
+
+void pread_all(int fd, uint8_t* dst, size_t n, uint64_t offset) {
+  while (n > 0) {
+    const ssize_t got = ::pread(fd, dst, n, static_cast<off_t>(offset));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw Error("truncated checkpoint");
+    }
+    if (got == 0) throw Error("truncated checkpoint");
+    dst += got;
+    offset += static_cast<uint64_t>(got);
+    n -= static_cast<size_t>(got);
+  }
+}
+
+class FileByteWriter {
+ public:
+  explicit FileByteWriter(const std::filesystem::path& path)
+      : path_(path), tmp_(path.string() + ".tmp") {
+    fd_ = ::open(tmp_.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd_ < 0) throw Error(std::string("checkpoint write: ") + std::strerror(errno));
+    buf_.reserve(kWriteBufferBytes);
+  }
+
+  ~FileByteWriter() {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      ::unlink(tmp_.c_str());
+    }
+  }
+
+  FileByteWriter(const FileByteWriter&) = delete;
+  FileByteWriter& operator=(const FileByteWriter&) = delete;
+
+  void raw(const uint8_t* data, size_t n) {
+    if (n == 0) return;
+    if (buf_.size() + n <= kWriteBufferBytes) {
+      buf_.insert(buf_.end(), data, data + n);
+      pos_ += n;
+      return;
+    }
+    flush();
+    if (n >= kWriteBufferBytes) {
+      write_all(fd_, data, n);
+      pos_ += n;
+      return;
+    }
+    buf_.insert(buf_.end(), data, data + n);
+    pos_ += n;
+  }
+
+  void u32(uint32_t value) {
+    const uint8_t b[4] = {
+        static_cast<uint8_t>(value),
+        static_cast<uint8_t>(value >> 8),
+        static_cast<uint8_t>(value >> 16),
+        static_cast<uint8_t>(value >> 24),
+    };
+    raw(b, 4);
+  }
+
   void u64(uint64_t value) {
     u32(static_cast<uint32_t>(value));
     u32(static_cast<uint32_t>(value >> 32));
   }
+
   void i32(int32_t value) { u32(static_cast<uint32_t>(value)); }
+
   void f32(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     u32(bits);
   }
+
   void pad8() {
-    while (bytes_.size() % 8 != 0) bytes_.push_back(0);
+    const size_t rem = static_cast<size_t>(pos_ % 8u);
+    if (rem == 0) return;
+    const uint8_t zeros[8] = {};
+    raw(zeros, 8u - rem);
   }
+
   void str(const std::string& value) {
     if (value.size() > 256) throw Error("checkpoint tensor mismatch: name");
     u32(static_cast<uint32_t>(value.size()));
-    bytes_.insert(bytes_.end(), value.begin(), value.end());
+    raw(reinterpret_cast<const uint8_t*>(value.data()), value.size());
     pad8();
   }
+
   void shape(const std::vector<int>& dims) {
     u32(static_cast<uint32_t>(dims.size()));
     for (int dim : dims) i32(dim);
     pad8();
   }
-  void f32s(const std::vector<float>& values) {
-    for (float value : values) f32(value);
+
+  void f32s(const float* values, size_t count) {
+    if (count == 0) return;
+    if (host_is_little_endian()) {
+      raw(reinterpret_cast<const uint8_t*>(values), count * sizeof(float));
+      return;
+    }
+    for (size_t i = 0; i < count; ++i) f32(values[i]);
   }
-  const std::vector<uint8_t>& bytes() const { return bytes_; }
+
+  void f32s(const std::vector<float>& values) { f32s(values.data(), values.size()); }
+
+  void tensor_f32s(const Tensor& tensor) {
+    if (tensor.place() == Place::Cpu && tensor.dtype() == DType::Float32 && !tensor.is_lazy_zero()) {
+      f32s(tensor.data(), static_cast<size_t>(tensor.numel()));
+      return;
+    }
+    const std::vector<float> host = tensor.to_host();
+    f32s(host);
+  }
+
+  void commit() {
+    flush();
+    if (::fsync(fd_) != 0) throw Error(std::string("checkpoint write: ") + std::strerror(errno));
+    if (::close(fd_) != 0) {
+      fd_ = -1;
+      ::unlink(tmp_.c_str());
+      throw Error(std::string("checkpoint write: ") + std::strerror(errno));
+    }
+    fd_ = -1;
+    std::filesystem::rename(tmp_, path_);
+  }
 
  private:
-  std::vector<uint8_t> bytes_;
+  void flush() {
+    if (buf_.empty()) return;
+    write_all(fd_, buf_.data(), buf_.size());
+    buf_.clear();
+  }
+
+  std::filesystem::path path_;
+  std::filesystem::path tmp_;
+  int fd_ = -1;
+  std::vector<uint8_t> buf_;
+  uint64_t pos_ = 0;
 };
 
-class ByteReader {
+class FileByteReader {
  public:
-  explicit ByteReader(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+  explicit FileByteReader(const std::filesystem::path& path) {
+    fd_ = ::open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) throw Error("truncated checkpoint");
+    struct stat st {};
+    if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) {
+      ::close(fd_);
+      fd_ = -1;
+      throw Error("truncated checkpoint");
+    }
+    size_ = static_cast<uint64_t>(st.st_size);
+    buf_.resize(kReadBufferBytes);
+  }
+
+  ~FileByteReader() {
+    if (fd_ >= 0) ::close(fd_);
+  }
+
+  FileByteReader(const FileByteReader&) = delete;
+  FileByteReader& operator=(const FileByteReader&) = delete;
+
+  uint64_t pos() const { return pos_; }
+  uint64_t remaining() const { return size_ - pos_; }
+
+  void read_bytes(uint8_t* dst, size_t n) {
+    need(n);
+    while (n > 0) {
+      if (pos_ < buf_start_ || pos_ >= buf_end_) refill();
+      const size_t avail = static_cast<size_t>(buf_end_ - pos_);
+      const size_t take = std::min(n, avail);
+      std::memcpy(dst, buf_.data() + static_cast<size_t>(pos_ - buf_start_), take);
+      dst += take;
+      pos_ += take;
+      n -= take;
+    }
+  }
 
   uint32_t u32() {
-    need(4);
-    uint32_t value = static_cast<uint32_t>(bytes_[pos_]) |
-                     (static_cast<uint32_t>(bytes_[pos_ + 1]) << 8) |
-                     (static_cast<uint32_t>(bytes_[pos_ + 2]) << 16) |
-                     (static_cast<uint32_t>(bytes_[pos_ + 3]) << 24);
-    pos_ += 4;
-    return value;
+    uint8_t b[4];
+    read_bytes(b, 4);
+    return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+           (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
   }
+
   uint64_t u64() {
     const uint64_t low = u32();
     const uint64_t high = u32();
     return low | (high << 32);
   }
+
   int32_t i32() { return static_cast<int32_t>(u32()); }
+
   float f32() {
     const uint32_t bits = u32();
     float value = 0.f;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
   }
-  void pad8() {
-    while (pos_ % 8 != 0) {
-      need(1);
-      ++pos_;
-    }
+
+  void skip(uint64_t n) {
+    need(n);
+    pos_ += n;
   }
+
+  void pad8() {
+    const uint64_t rem = pos_ % 8u;
+    if (rem != 0) skip(8u - rem);
+  }
+
   std::string str() {
     const uint32_t len = u32();
     if (len > 256) throw Error("checkpoint tensor mismatch: name");
-    need(len);
-    std::string value(reinterpret_cast<const char*>(bytes_.data() + pos_), len);
-    pos_ += len;
+    std::string value(len, '\0');
+    if (len > 0) read_bytes(reinterpret_cast<uint8_t*>(value.data()), len);
     pad8();
     return value;
   }
+
   std::vector<int> shape() {
     const uint32_t rank = u32();
     if (rank != 1 && rank != 2 && rank != 4) throw Error("checkpoint tensor mismatch: rank");
-    if (rank > (bytes_.size() - pos_) / 4) throw Error("truncated checkpoint");
+    if (rank > remaining() / 4u) throw Error("truncated checkpoint");
     std::vector<int> dims(rank);
     for (uint32_t i = 0; i < rank; ++i) dims[i] = i32();
     pad8();
     return dims;
   }
-  std::vector<float> f32s(uint32_t count) {
-    if (static_cast<uint64_t>(count) > (bytes_.size() - pos_) / 4) throw Error("truncated checkpoint");
-    std::vector<float> values(count);
-    for (uint32_t i = 0; i < count; ++i) values[i] = f32();
-    return values;
+
+  uint64_t skip_f32s(uint32_t count) {
+    const uint64_t bytes = static_cast<uint64_t>(count) * 4u;
+    need(bytes);
+    const uint64_t offset = pos_;
+    pos_ += bytes;
+    return offset;
+  }
+
+  void read_f32s_at(uint64_t offset, float* dst, uint32_t count) const {
+    if (count == 0) return;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(float);
+    if (offset > size_ || bytes > size_ - offset) throw Error("truncated checkpoint");
+    if (host_is_little_endian()) {
+      pread_all(fd_, reinterpret_cast<uint8_t*>(dst), bytes, offset);
+      return;
+    }
+    std::vector<uint8_t> raw(bytes);
+    pread_all(fd_, raw.data(), bytes, offset);
+    for (uint32_t i = 0; i < count; ++i) {
+      const size_t j = static_cast<size_t>(i) * 4u;
+      const uint32_t bits = static_cast<uint32_t>(raw[j]) | (static_cast<uint32_t>(raw[j + 1]) << 8) |
+                            (static_cast<uint32_t>(raw[j + 2]) << 16) |
+                            (static_cast<uint32_t>(raw[j + 3]) << 24);
+      std::memcpy(&dst[i], &bits, sizeof(float));
+    }
   }
 
  private:
-  void need(size_t n) const {
-    if (pos_ + n > bytes_.size()) throw Error("truncated checkpoint");
+  void need(uint64_t n) const {
+    if (n > size_ - pos_) throw Error("truncated checkpoint");
   }
-  std::vector<uint8_t> bytes_;
-  size_t pos_ = 0;
+
+  void refill() {
+    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(buf_.size(), size_ - pos_));
+    pread_all(fd_, buf_.data(), chunk, pos_);
+    buf_start_ = pos_;
+    buf_end_ = pos_ + chunk;
+  }
+
+  int fd_ = -1;
+  uint64_t size_ = 0;
+  uint64_t pos_ = 0;
+  std::vector<uint8_t> buf_;
+  uint64_t buf_start_ = 0;
+  uint64_t buf_end_ = 0;
 };
 
-struct ParsedParam {
+struct ParsedParamMeta {
   std::string name;
   std::vector<int> shape;
-  std::vector<float> data;
+  uint32_t numel = 0;
+  uint64_t data_offset = 0;
 };
 
-struct ParsedBn {
+struct ParsedBnMeta {
   std::string prefix;
   uint64_t batches = 0;
-  std::vector<float> mean;
-  std::vector<float> var;
+  uint32_t channels = 0;
+  uint64_t mean_offset = 0;
+  uint64_t var_offset = 0;
 };
 
-struct ParsedOpt {
+struct ParsedOptMeta {
   float learning_rate = 0.f;
   float momentum = 0.f;
-  std::vector<std::vector<float>> velocity;
+  std::vector<uint32_t> numels;
+  std::vector<uint64_t> offsets;
 };
 
-struct ParsedAdamGroup {
+struct ParsedAdamGroupMeta {
   float weight_decay = 0.f;
-  std::vector<std::vector<float>> m;
-  std::vector<std::vector<float>> v;
+  std::vector<uint32_t> numels;
+  std::vector<uint64_t> m_offsets;
+  std::vector<uint64_t> v_offsets;
 };
 
-struct ParsedAdamW {
+struct ParsedAdamWMeta {
   float lr = 0.f;
   float beta1 = 0.f;
   float beta2 = 0.f;
   float eps = 0.f;
-  std::vector<ParsedAdamGroup> groups;
+  std::vector<ParsedAdamGroupMeta> groups;
 };
 
 struct Header {
@@ -192,32 +392,19 @@ std::string strip_suffix(const std::string& name, const std::string& suffix) {
   return name.substr(0, name.size() - suffix.size());
 }
 
-void write_all(int fd, const uint8_t* data, size_t n) {
-  while (n > 0) {
-    const ssize_t wrote = ::write(fd, data, n);
-    if (wrote < 0) {
-      if (errno == EINTR) continue;
-      throw Error(std::string("checkpoint write: ") + std::strerror(errno));
-    }
-    data += wrote;
-    n -= static_cast<size_t>(wrote);
+void load_tensor_from_file(const FileByteReader& reader, uint64_t offset, uint32_t numel, Tensor& dst,
+                           std::vector<float>& staging, Context& ctx) {
+  if (dst.place() == Place::Cpu && dst.dtype() == DType::Float32) {
+    reader.read_f32s_at(offset, dst.data(), numel);
+    return;
   }
+  staging.resize(numel);
+  reader.read_f32s_at(offset, staging.data(), numel);
+  dst.copy_from_host(staging.data(), static_cast<int64_t>(numel));
+  ctx.synchronize();
 }
 
-std::vector<uint8_t> read_file(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) throw Error("truncated checkpoint");
-  in.seekg(0, std::ios::end);
-  const std::streamoff size = in.tellg();
-  if (size < 32) throw Error("truncated checkpoint");
-  in.seekg(0, std::ios::beg);
-  std::vector<uint8_t> bytes(static_cast<size_t>(size));
-  in.read(reinterpret_cast<char*>(bytes.data()), size);
-  if (!in) throw Error("truncated checkpoint");
-  return bytes;
-}
-
-Header read_header(ByteReader& reader, uint32_t max_version = kVersionBiasAdamW) {
+Header read_header(FileByteReader& reader, uint32_t max_version = kVersionBiasAdamW) {
   const uint32_t magic = reader.u32();
   if (magic != kMagic) throw Error("bad checkpoint magic");
   const uint32_t version = reader.u32();
@@ -268,7 +455,7 @@ uint32_t transformer_file_version(const TransformerConfig& config, bool kind_wor
 }
 
 std::variant<MlpConfig, ConvConfig, ResNetConfig, ConvResNetConfig, RnnConfig, TransformerConfig>
-read_config(ByteReader& reader, uint32_t family, uint32_t version) {
+read_config(FileByteReader& reader, uint32_t family, uint32_t version) {
   if (family == 1) {
     MlpConfig config;
     config.input_size = reader.i32();
@@ -435,11 +622,11 @@ read_config(ByteReader& reader, uint32_t family, uint32_t version) {
   throw Error("bad checkpoint family");
 }
 
-std::vector<ParsedParam> read_params(ByteReader& reader, uint32_t* count_out) {
+std::vector<ParsedParamMeta> read_params_meta(FileByteReader& reader, uint32_t* count_out) {
   const uint32_t count = reader.u32();
   reader.u32();
   if (count > 1000000u) throw Error("truncated checkpoint");
-  std::vector<ParsedParam> params(count);
+  std::vector<ParsedParamMeta> params(count);
   for (uint32_t i = 0; i < count; ++i) {
     params[i].name = reader.str();
     params[i].shape = reader.shape();
@@ -448,51 +635,55 @@ std::vector<ParsedParam> read_params(ByteReader& reader, uint32_t* count_out) {
     if (dtype != kFloat32 || product(params[i].shape) != static_cast<int64_t>(numel)) {
       throw Error("checkpoint tensor mismatch: " + params[i].name);
     }
-    params[i].data = reader.f32s(numel);
+    params[i].numel = numel;
+    params[i].data_offset = reader.skip_f32s(numel);
     reader.pad8();
   }
   *count_out = count;
   return params;
 }
 
-std::vector<ParsedBn> read_bn(ByteReader& reader) {
+std::vector<ParsedBnMeta> read_bn_meta(FileByteReader& reader) {
   const uint32_t count = reader.u32();
   reader.u32();
   if (count > 1000000u) throw Error("truncated checkpoint");
-  std::vector<ParsedBn> layers(count);
+  std::vector<ParsedBnMeta> layers(count);
   for (uint32_t i = 0; i < count; ++i) {
     layers[i].prefix = reader.str();
     layers[i].batches = reader.u64();
     const uint32_t channels = reader.u32();
     reader.u32();
     if (channels == 0 || channels > 1000000u) throw Error("checkpoint tensor mismatch: " + layers[i].prefix);
-    layers[i].mean = reader.f32s(channels);
-    layers[i].var = reader.f32s(channels);
+    layers[i].channels = channels;
+    layers[i].mean_offset = reader.skip_f32s(channels);
+    layers[i].var_offset = reader.skip_f32s(channels);
     reader.pad8();
   }
   return layers;
 }
 
-ParsedOpt read_opt(ByteReader& reader, const std::vector<ParsedParam>& params) {
-  ParsedOpt opt;
+ParsedOptMeta read_opt_meta(FileByteReader& reader, const std::vector<ParsedParamMeta>& params) {
+  ParsedOptMeta opt;
   opt.learning_rate = reader.f32();
   opt.momentum = reader.f32();
   const uint32_t count = reader.u32();
   reader.u32();
   if (count != params.size()) throw Error("optimizer state mismatch");
-  opt.velocity.resize(count);
+  opt.numels.resize(count);
+  opt.offsets.resize(count);
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t numel = reader.u32();
     reader.u32();
-    if (numel != params[i].data.size()) throw Error("optimizer state mismatch");
-    opt.velocity[i] = reader.f32s(numel);
+    if (numel != params[i].numel) throw Error("optimizer state mismatch");
+    opt.numels[i] = numel;
+    opt.offsets[i] = reader.skip_f32s(numel);
     reader.pad8();
   }
   return opt;
 }
 
-ParsedAdamW read_adamw(ByteReader& reader, const std::vector<ParsedParam>& params) {
-  ParsedAdamW opt;
+ParsedAdamWMeta read_adamw_meta(FileByteReader& reader, const std::vector<ParsedParamMeta>& params) {
+  ParsedAdamWMeta opt;
   opt.lr = reader.f32();
   opt.beta1 = reader.f32();
   opt.beta2 = reader.f32();
@@ -507,19 +698,21 @@ ParsedAdamW read_adamw(ByteReader& reader, const std::vector<ParsedParam>& param
     const uint32_t param_count = reader.u32();
     if (param_count == 0 || param_count > 1000000u) throw Error("optimizer state mismatch");
     if (seen + param_count > params.size()) throw Error("optimizer state mismatch");
-    opt.groups[g].m.resize(param_count);
-    opt.groups[g].v.resize(param_count);
+    opt.groups[g].numels.resize(param_count);
+    opt.groups[g].m_offsets.resize(param_count);
+    opt.groups[g].v_offsets.resize(param_count);
     for (uint32_t i = 0; i < param_count; ++i) {
       const uint32_t numel_m = reader.u32();
       if (reader.u32() != 0) throw Error("optimizer state mismatch");
-      if (seen >= params.size() || numel_m != params[seen].data.size()) {
+      if (seen >= params.size() || numel_m != params[seen].numel) {
         throw Error("optimizer state mismatch");
       }
-      opt.groups[g].m[i] = reader.f32s(numel_m);
+      opt.groups[g].numels[i] = numel_m;
+      opt.groups[g].m_offsets[i] = reader.skip_f32s(numel_m);
       reader.pad8();
       const uint32_t numel_v = reader.u32();
       if (reader.u32() != 0 || numel_v != numel_m) throw Error("optimizer state mismatch");
-      opt.groups[g].v[i] = reader.f32s(numel_v);
+      opt.groups[g].v_offsets[i] = reader.skip_f32s(numel_v);
       reader.pad8();
       ++seen;
     }
@@ -528,14 +721,14 @@ ParsedAdamW read_adamw(ByteReader& reader, const std::vector<ParsedParam>& param
   return opt;
 }
 
-void require_match(const ParsedParam& parsed, const NamedParam& param) {
+void require_match(const ParsedParamMeta& parsed, const NamedParam& param) {
   if (parsed.name != param.name || parsed.shape != param.value->shape() ||
-      static_cast<int64_t>(parsed.data.size()) != param.value->numel()) {
+      static_cast<int64_t>(parsed.numel) != param.value->numel()) {
     throw Error("checkpoint tensor mismatch: " + parsed.name);
   }
 }
 
-void write_extended_config(ByteWriter& writer, const TransformerConfig& config) {
+void write_extended_config(FileByteWriter& writer, const TransformerConfig& config) {
   writer.i32(config.head_dim);
   writer.i32(config.num_kv_heads);
   writer.u32(config.qk_norm ? 1u : 0u);
@@ -543,7 +736,7 @@ void write_extended_config(ByteWriter& writer, const TransformerConfig& config) 
   writer.f32(config.rms_eps);
 }
 
-void write_bias_tail(ByteWriter& writer, const TransformerConfig& config) {
+void write_bias_tail(FileByteWriter& writer, const TransformerConfig& config) {
   writer.u32(config.qkv_bias ? 1u : 0u);
   writer.u32(config.attn_out_bias ? 1u : 0u);
   writer.u32(config.mlp_bias ? 1u : 0u);
@@ -563,7 +756,7 @@ void write_bias_tail(ByteWriter& writer, const TransformerConfig& config) {
   writer.u32(config.mlm_head ? 1u : 0u);
 }
 
-void write_transformer_config(ByteWriter& writer, const TransformerConfig& config, uint32_t version) {
+void write_transformer_config(FileByteWriter& writer, const TransformerConfig& config, uint32_t version) {
   writer.i32(config.vocab_size);
   writer.i32(config.d_model);
   writer.i32(config.num_heads);
@@ -589,21 +782,20 @@ void write_transformer_config(ByteWriter& writer, const TransformerConfig& confi
   }
 }
 
-void write_params(ByteWriter& writer, const std::vector<NamedParam>& params) {
+void write_params(FileByteWriter& writer, const std::vector<NamedParam>& params) {
   writer.u32(static_cast<uint32_t>(params.size()));
   writer.u32(0);
   for (const NamedParam& param : params) {
-    const std::vector<float> values = param.value->to_host();
     writer.str(param.name);
     writer.shape(param.value->shape());
     writer.u32(kFloat32);
-    writer.u32(static_cast<uint32_t>(values.size()));
-    writer.f32s(values);
+    writer.u32(static_cast<uint32_t>(param.value->numel()));
+    writer.tensor_f32s(*param.value);
     writer.pad8();
   }
 }
 
-void write_bn(ByteWriter& writer, const std::vector<NamedBuffer>& buffers) {
+void write_bn(FileByteWriter& writer, const std::vector<NamedBuffer>& buffers) {
   if (buffers.size() % 2 != 0) throw Error("checkpoint tensor mismatch: batch-norm buffers");
   writer.u32(static_cast<uint32_t>(buffers.size() / 2));
   writer.u32(0);
@@ -613,46 +805,26 @@ void write_bn(ByteWriter& writer, const std::vector<NamedBuffer>& buffers) {
     if (mean_prefix.empty() || mean_prefix != var_prefix) {
       throw Error("checkpoint tensor mismatch: " + buffers[i].name);
     }
-    const std::vector<float> mean = buffers[i].value->to_host();
-    const std::vector<float> var = buffers[i + 1].value->to_host();
     writer.str(mean_prefix);
     writer.u64(*buffers[i].batches);
-    writer.u32(static_cast<uint32_t>(mean.size()));
+    writer.u32(static_cast<uint32_t>(buffers[i].value->numel()));
     writer.u32(0);
-    writer.f32s(mean);
-    writer.f32s(var);
+    writer.tensor_f32s(*buffers[i].value);
+    writer.tensor_f32s(*buffers[i + 1].value);
     writer.pad8();
   }
 }
 
-void write_sgd(ByteWriter& writer, const Sgd& optimizer) {
+void write_sgd(FileByteWriter& writer, const Sgd& optimizer) {
   writer.f32(optimizer.learning_rate());
   writer.f32(optimizer.momentum());
   writer.u32(static_cast<uint32_t>(optimizer.velocity().size()));
   writer.u32(0);
   for (const Tensor& velocity : optimizer.velocity()) {
-    const std::vector<float> values = velocity.to_host();
-    writer.u32(static_cast<uint32_t>(values.size()));
+    writer.u32(static_cast<uint32_t>(velocity.numel()));
     writer.u32(0);
-    writer.f32s(values);
+    writer.tensor_f32s(velocity);
     writer.pad8();
-  }
-}
-
-void commit_checkpoint(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
-  const std::filesystem::path tmp = path.string() + ".tmp";
-  int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-  if (fd < 0) throw Error(std::string("checkpoint write: ") + std::strerror(errno));
-  try {
-    write_all(fd, bytes.data(), bytes.size());
-    if (::fsync(fd) != 0) throw Error(std::string("checkpoint write: ") + std::strerror(errno));
-    if (::close(fd) != 0) throw Error(std::string("checkpoint write: ") + std::strerror(errno));
-    fd = -1;
-    std::filesystem::rename(tmp, path);
-  } catch (...) {
-    if (fd >= 0) ::close(fd);
-    ::unlink(tmp.c_str());
-    throw;
   }
 }
 
@@ -672,21 +844,11 @@ std::vector<NamedParam> flat_params(const AdamW& optimizer) {
   return params;
 }
 
-void write_optimizer_sgd(ByteWriter& writer, const Sgd& optimizer) {
-  writer.f32(optimizer.learning_rate());
-  writer.f32(optimizer.momentum());
-  writer.u32(static_cast<uint32_t>(optimizer.velocity().size()));
-  writer.u32(0);
-  for (const Tensor& velocity : optimizer.velocity()) {
-    const std::vector<float> values = velocity.to_host();
-    writer.u32(static_cast<uint32_t>(values.size()));
-    writer.u32(0);
-    writer.f32s(values);
-    writer.pad8();
-  }
+void write_optimizer_sgd(FileByteWriter& writer, const Sgd& optimizer) {
+  write_sgd(writer, optimizer);
 }
 
-void write_optimizer_adamw(ByteWriter& writer, const AdamW& optimizer) {
+void write_optimizer_adamw(FileByteWriter& writer, const AdamW& optimizer) {
   writer.u32(kKindAdamW);
   writer.f32(optimizer.learning_rate());
   writer.f32(optimizer.beta1());
@@ -703,18 +865,18 @@ void write_optimizer_adamw(ByteWriter& writer, const AdamW& optimizer) {
       if (flat >= optimizer.m().size() || flat >= optimizer.v().size() || param.value == nullptr) {
         throw Error("optimizer state mismatch");
       }
-      const std::vector<float> m = optimizer.m()[flat].to_host();
-      const std::vector<float> v = optimizer.v()[flat].to_host();
-      if (m.size() != static_cast<size_t>(param.value->numel()) || v.size() != m.size()) {
+      const Tensor& m_t = optimizer.m()[flat];
+      const Tensor& v_t = optimizer.v()[flat];
+      if (m_t.numel() != param.value->numel() || v_t.numel() != m_t.numel()) {
         throw Error("optimizer state mismatch");
       }
-      writer.u32(static_cast<uint32_t>(m.size()));
+      writer.u32(static_cast<uint32_t>(m_t.numel()));
       writer.u32(0);
-      writer.f32s(m);
+      writer.tensor_f32s(m_t);
       writer.pad8();
-      writer.u32(static_cast<uint32_t>(v.size()));
+      writer.u32(static_cast<uint32_t>(v_t.numel()));
       writer.u32(0);
-      writer.f32s(v);
+      writer.tensor_f32s(v_t);
       writer.pad8();
       ++flat;
     }
@@ -722,7 +884,7 @@ void write_optimizer_adamw(ByteWriter& writer, const AdamW& optimizer) {
   if (flat != optimizer.m().size() || flat != optimizer.v().size()) throw Error("optimizer state mismatch");
 }
 
-void write_model(ByteWriter& writer, const Network& network, uint32_t version, uint64_t step,
+void write_model(FileByteWriter& writer, const Network& network, uint32_t version, uint64_t step,
                  uint32_t optimizer_present) {
   const std::vector<NamedParam> params = network.parameters();
   const std::vector<NamedBuffer> buffers = network.buffers();
@@ -809,49 +971,62 @@ void write_model(ByteWriter& writer, const Network& network, uint32_t version, u
   write_bn(writer, buffers);
 }
 
-AdamW resume_adamw(const std::vector<NamedParam>& live, const ParsedAdamW& parsed, uint64_t step) {
+AdamW resume_adamw(const FileByteReader& reader, const std::vector<NamedParam>& live,
+                   const ParsedAdamWMeta& parsed, uint64_t step, std::vector<float>& staging,
+                   Context& ctx) {
   std::vector<AdamWGroup> groups;
   groups.reserve(parsed.groups.size());
   size_t cursor = 0;
-  for (const ParsedAdamGroup& group : parsed.groups) {
+  for (const ParsedAdamGroupMeta& group : parsed.groups) {
     AdamWGroup built;
     built.weight_decay = group.weight_decay;
-    built.params.reserve(group.m.size());
-    for (size_t i = 0; i < group.m.size(); ++i) built.params.push_back(live[cursor + i]);
-    cursor += group.m.size();
+    built.params.reserve(group.numels.size());
+    for (size_t i = 0; i < group.numels.size(); ++i) built.params.push_back(live[cursor + i]);
+    cursor += group.numels.size();
     groups.push_back(std::move(built));
   }
   AdamW adamw(std::move(groups), parsed.lr, parsed.beta1, parsed.beta2, parsed.eps);
   size_t flat = 0;
-  for (const ParsedAdamGroup& group : parsed.groups) {
-    for (size_t i = 0; i < group.m.size(); ++i, ++flat) {
-      adamw.m()[flat].copy_from_host(group.m[i]);
-      adamw.v()[flat].copy_from_host(group.v[i]);
+  for (const ParsedAdamGroupMeta& group : parsed.groups) {
+    for (size_t i = 0; i < group.numels.size(); ++i, ++flat) {
+      load_tensor_from_file(reader, group.m_offsets[i], group.numels[i], adamw.m()[flat], staging, ctx);
+      load_tensor_from_file(reader, group.v_offsets[i], group.numels[i], adamw.v()[flat], staging, ctx);
     }
   }
   adamw.set_step_count(step);
   return adamw;
 }
 
+struct ScopedTrainingBudget {
+  Context& ctx;
+  bool prev;
+  ScopedTrainingBudget(Context& c, bool enable) : ctx(c), prev(c.training_budget()) {
+    ctx.set_training_budget(enable);
+  }
+  ~ScopedTrainingBudget() { ctx.set_training_budget(prev); }
+  ScopedTrainingBudget(const ScopedTrainingBudget&) = delete;
+  ScopedTrainingBudget& operator=(const ScopedTrainingBudget&) = delete;
+};
+
 }  // namespace
 
 void Network::save(const std::filesystem::path& path, const Sgd* optimizer) const {
   if (optimizer) require_owned_by(*this, optimizer->params());
   ctx_->synchronize();
-  ByteWriter writer;
+  FileByteWriter writer(path);
   const uint32_t version = std::holds_alternative<TransformerConfig>(config())
                                ? transformer_file_version(std::get<TransformerConfig>(config()), false)
                                : kVersion;
   write_model(writer, *this, version, optimizer ? optimizer->step_count() : 0, optimizer ? 1u : 0u);
   if (optimizer) write_optimizer_sgd(writer, *optimizer);
-  commit_checkpoint(path, writer.bytes());
+  writer.commit();
 }
 
 void Network::save(const std::filesystem::path& path, const AdamW* optimizer) const {
   // Resume splits parameters() by stored group sizes, so groups must be that order.
   if (optimizer) require_owned_by(*this, flat_params(*optimizer));
   ctx_->synchronize();
-  ByteWriter writer;
+  FileByteWriter writer(path);
   uint32_t version = kVersionAdamW;
   if (std::holds_alternative<TransformerConfig>(config())) {
     const TransformerConfig& transformer = std::get<TransformerConfig>(config());
@@ -860,45 +1035,49 @@ void Network::save(const std::filesystem::path& path, const AdamW* optimizer) co
   }
   write_model(writer, *this, version, optimizer ? optimizer->step_count() : 0, optimizer ? 1u : 0u);
   if (optimizer) write_optimizer_adamw(writer, *optimizer);
-  commit_checkpoint(path, writer.bytes());
+  writer.commit();
 }
 
 Network::Loaded Network::load(Context& ctx, const std::filesystem::path& path, LoadMode mode) {
-  ByteReader reader(read_file(path));
+  FileByteReader reader(path);
   const Header header = read_header(reader);
   auto config = read_config(reader, header.family, header.version);
   uint32_t param_count = 0;
-  const std::vector<ParsedParam> parsed_params = read_params(reader, &param_count);
-  const std::vector<ParsedBn> parsed_bn = read_bn(reader);
-  std::optional<ParsedOpt> parsed_sgd;
-  std::optional<ParsedAdamW> parsed_adamw;
+  const std::vector<ParsedParamMeta> parsed_params = read_params_meta(reader, &param_count);
+  const std::vector<ParsedBnMeta> parsed_bn = read_bn_meta(reader);
+  std::optional<ParsedOptMeta> parsed_sgd;
+  std::optional<ParsedAdamWMeta> parsed_adamw;
   if (header.optimizer_present) {
     if (header.version == kVersion || header.version == kVersionExt || header.version == kVersionBert ||
         header.version == kVersionBias) {
-      parsed_sgd = read_opt(reader, parsed_params);
+      parsed_sgd = read_opt_meta(reader, parsed_params);
     } else {
       const uint32_t kind = reader.u32();
-      if (kind == kKindSgd) parsed_sgd = read_opt(reader, parsed_params);
-      else if (kind == kKindAdamW) parsed_adamw = read_adamw(reader, parsed_params);
+      if (kind == kKindSgd) parsed_sgd = read_opt_meta(reader, parsed_params);
+      else if (kind == kKindAdamW) parsed_adamw = read_adamw_meta(reader, parsed_params);
       else throw Error("unsupported optimizer kind " + std::to_string(kind));
     }
   }
   if (mode == LoadMode::Resume && !parsed_sgd && !parsed_adamw) throw Error("optimizer block missing");
 
-  Network network = std::visit(
-      [&](const auto& cfg) -> Network {
-        using T = std::decay_t<decltype(cfg)>;
-        if constexpr (std::is_same_v<T, MlpConfig>) return build_mlp(ctx, cfg, 0);
-        else if constexpr (std::is_same_v<T, ConvConfig>) return build_conv(ctx, cfg, 0);
-        else if constexpr (std::is_same_v<T, ResNetConfig>) return build_resnet(ctx, cfg, 0);
-        else if constexpr (std::is_same_v<T, ConvResNetConfig>) return build_conv_resnet(ctx, cfg, 0);
-        else if constexpr (std::is_same_v<T, RnnConfig>) return build_rnn(ctx, cfg, 0);
-        else {
-          static_assert(std::is_same_v<T, TransformerConfig>);
-          return build_transformer_network(ctx, cfg, 0);
-        }
-      },
-      config);
+  Network network = [&] {
+    ScopedSkipParamInit skip_init(true);
+    ScopedTrainingBudget train_budget(ctx, mode == LoadMode::Resume || ctx.training_budget());
+    return std::visit(
+        [&](const auto& cfg) -> Network {
+          using T = std::decay_t<decltype(cfg)>;
+          if constexpr (std::is_same_v<T, MlpConfig>) return build_mlp(ctx, cfg, 0);
+          else if constexpr (std::is_same_v<T, ConvConfig>) return build_conv(ctx, cfg, 0);
+          else if constexpr (std::is_same_v<T, ResNetConfig>) return build_resnet(ctx, cfg, 0);
+          else if constexpr (std::is_same_v<T, ConvResNetConfig>) return build_conv_resnet(ctx, cfg, 0);
+          else if constexpr (std::is_same_v<T, RnnConfig>) return build_rnn(ctx, cfg, 0);
+          else {
+            static_assert(std::is_same_v<T, TransformerConfig>);
+            return build_transformer_network(ctx, cfg, 0);
+          }
+        },
+        config);
+  }();
 
   const std::vector<NamedParam> params = network.parameters();
   if (params.size() != parsed_params.size()) throw Error("checkpoint tensor mismatch: count");
@@ -910,16 +1089,22 @@ Network::Loaded Network::load(Context& ctx, const std::filesystem::path& path, L
     const std::string mean_prefix = strip_suffix(buffers[2 * i].name, ".running_mean");
     const std::string var_prefix = strip_suffix(buffers[2 * i + 1].name, ".running_var");
     if (mean_prefix != parsed_bn[i].prefix || var_prefix != parsed_bn[i].prefix ||
-        buffers[2 * i].value->shape() != std::vector<int>{static_cast<int>(parsed_bn[i].mean.size())} ||
-        buffers[2 * i + 1].value->shape() != std::vector<int>{static_cast<int>(parsed_bn[i].var.size())}) {
+        buffers[2 * i].value->shape() != std::vector<int>{static_cast<int>(parsed_bn[i].channels)} ||
+        buffers[2 * i + 1].value->shape() != std::vector<int>{static_cast<int>(parsed_bn[i].channels)}) {
       throw Error("checkpoint tensor mismatch: " + parsed_bn[i].prefix);
     }
   }
 
-  for (size_t i = 0; i < params.size(); ++i) params[i].value->copy_from_host(parsed_params[i].data);
+  std::vector<float> staging;
+  for (size_t i = 0; i < params.size(); ++i) {
+    load_tensor_from_file(reader, parsed_params[i].data_offset, parsed_params[i].numel, *params[i].value,
+                          staging, ctx);
+  }
   for (size_t i = 0; i < parsed_bn.size(); ++i) {
-    buffers[2 * i].value->copy_from_host(parsed_bn[i].mean);
-    buffers[2 * i + 1].value->copy_from_host(parsed_bn[i].var);
+    load_tensor_from_file(reader, parsed_bn[i].mean_offset, parsed_bn[i].channels, *buffers[2 * i].value,
+                          staging, ctx);
+    load_tensor_from_file(reader, parsed_bn[i].var_offset, parsed_bn[i].channels,
+                          *buffers[2 * i + 1].value, staging, ctx);
     *buffers[2 * i].batches = parsed_bn[i].batches;
   }
   if (header.training) network.train();
@@ -928,13 +1113,15 @@ Network::Loaded Network::load(Context& ctx, const std::filesystem::path& path, L
   Loaded loaded{std::move(network), std::nullopt, std::nullopt, header.step};
   if (mode == LoadMode::Resume && parsed_sgd) {
     Sgd optimizer(loaded.network.parameters(), parsed_sgd->learning_rate, parsed_sgd->momentum);
-    for (size_t i = 0; i < parsed_sgd->velocity.size(); ++i) {
-      optimizer.velocity()[i].copy_from_host(parsed_sgd->velocity[i]);
+    for (size_t i = 0; i < parsed_sgd->offsets.size(); ++i) {
+      load_tensor_from_file(reader, parsed_sgd->offsets[i], parsed_sgd->numels[i],
+                            optimizer.velocity()[i], staging, ctx);
     }
     optimizer.set_step_count(header.step);
     loaded.optimizer = std::move(optimizer);
   } else if (mode == LoadMode::Resume && parsed_adamw) {
-    loaded.adamw = resume_adamw(loaded.network.parameters(), *parsed_adamw, header.step);
+    loaded.adamw = resume_adamw(reader, loaded.network.parameters(), *parsed_adamw, header.step,
+                                staging, ctx);
   }
   ctx.synchronize();
   return loaded;
@@ -953,7 +1140,7 @@ void Transformer::save(const std::filesystem::path& path, const Sgd* optimizer) 
   const std::vector<NamedParam> params = parameters();
   const TransformerConfig& config = std::get<TransformerConfig>(network().config());
 
-  ByteWriter writer;
+  FileByteWriter writer(path);
   writer.u32(kMagic);
   const uint32_t version = transformer_file_version(config, optimizer != nullptr);
   writer.u32(version);
@@ -970,7 +1157,7 @@ void Transformer::save(const std::filesystem::path& path, const Sgd* optimizer) 
     writer.u32(kKindSgd);
     write_sgd(writer, *optimizer);
   }
-  commit_checkpoint(path, writer.bytes());
+  writer.commit();
 }
 
 void Transformer::save(const std::filesystem::path& path, const AdamW* optimizer) const {
@@ -987,7 +1174,7 @@ void Transformer::save(const std::filesystem::path& path, const AdamW* optimizer
   const std::vector<NamedParam> params = parameters();
   const TransformerConfig& config = std::get<TransformerConfig>(network().config());
 
-  ByteWriter writer;
+  FileByteWriter writer(path);
   writer.u32(kMagic);
   const uint32_t version = transformer_file_version(config, transformer_v7(config) ? optimizer != nullptr : true);
   writer.u32(version);
@@ -1001,52 +1188,69 @@ void Transformer::save(const std::filesystem::path& path, const AdamW* optimizer
   write_params(writer, params);
   write_bn(writer, {});
   if (optimizer) write_optimizer_adamw(writer, *optimizer);
-  commit_checkpoint(path, writer.bytes());
+  writer.commit();
 }
 
 Transformer::Loaded Transformer::load(Context& ctx, const std::filesystem::path& path, LoadMode mode) {
-  ByteReader reader(read_file(path));
+  FileByteReader reader(path);
   const Header header = read_header(reader, kVersionBiasAdamW);
   if (header.family != static_cast<uint32_t>(Family::Transformer)) throw Error("bad checkpoint family");
   const auto config_var = read_config(reader, header.family, header.version);
   const TransformerConfig& config = std::get<TransformerConfig>(config_var);
   uint32_t param_count = 0;
-  const std::vector<ParsedParam> parsed_params = read_params(reader, &param_count);
-  const std::vector<ParsedBn> parsed_bn = read_bn(reader);
+  const std::vector<ParsedParamMeta> parsed_params = read_params_meta(reader, &param_count);
+  const std::vector<ParsedBnMeta> parsed_bn = read_bn_meta(reader);
   if (!parsed_bn.empty()) throw Error("checkpoint tensor mismatch: batch-norm buffers");
-  std::optional<ParsedOpt> parsed_opt;
-  std::optional<ParsedAdamW> parsed_adamw;
+  std::optional<ParsedOptMeta> parsed_opt;
+  std::optional<ParsedAdamWMeta> parsed_adamw;
   if (header.optimizer_present) {
     if (header.version == kVersionAdamW || header.version == kVersionExtAdamW ||
         header.version == kVersionBertAdamW || header.version == kVersionBiasAdamW) {
       const uint32_t kind = reader.u32();
-      if (kind == kKindSgd) parsed_opt = read_opt(reader, parsed_params);
-      else if (kind == kKindAdamW) parsed_adamw = read_adamw(reader, parsed_params);
+      if (kind == kKindSgd) parsed_opt = read_opt_meta(reader, parsed_params);
+      else if (kind == kKindAdamW) parsed_adamw = read_adamw_meta(reader, parsed_params);
       else throw Error("unsupported optimizer kind " + std::to_string(kind));
     } else {
-      parsed_opt = read_opt(reader, parsed_params);
+      parsed_opt = read_opt_meta(reader, parsed_params);
     }
   }
   if (mode == LoadMode::Resume && !parsed_opt && !parsed_adamw) throw Error("optimizer block missing");
 
-  Transformer model(ctx, config, 0);
+  BudgetMode budget_mode = ctx.training_budget() ? BudgetMode::TrainAdamW : BudgetMode::Inference;
+  if (mode == LoadMode::Resume) {
+    budget_mode = parsed_adamw ? BudgetMode::TrainAdamW : BudgetMode::TrainSgd;
+  }
+  const TransformerPlan plan = plan_transformer(ctx, config, budget_mode);
+
+  Transformer model = [&] {
+    ScopedSkipParamInit skip_init(true);
+    return Transformer(ctx, config, 0, plan.embedding_place, plan.cuda_layers);
+  }();
+
   const std::vector<NamedParam> params = model.parameters();
   if (params.size() != parsed_params.size()) throw Error("checkpoint tensor mismatch: count");
   for (size_t i = 0; i < params.size(); ++i) require_match(parsed_params[i], params[i]);
-  for (size_t i = 0; i < params.size(); ++i) params[i].value->copy_from_host(parsed_params[i].data);
+
+  std::vector<float> staging;
+  for (size_t i = 0; i < params.size(); ++i) {
+    load_tensor_from_file(reader, parsed_params[i].data_offset, parsed_params[i].numel, *params[i].value,
+                          staging, ctx);
+  }
   if (header.training) model.train();
   else model.eval();
 
   Loaded loaded{std::move(model), std::nullopt, header.step};
   if (mode == LoadMode::Resume && parsed_opt) {
     Sgd optimizer(loaded.model.parameters(), parsed_opt->learning_rate, parsed_opt->momentum);
-    for (size_t i = 0; i < parsed_opt->velocity.size(); ++i) {
-      optimizer.velocity()[i].copy_from_host(parsed_opt->velocity[i]);
+    for (size_t i = 0; i < parsed_opt->offsets.size(); ++i) {
+      load_tensor_from_file(reader, parsed_opt->offsets[i], parsed_opt->numels[i],
+                            optimizer.velocity()[i], staging, ctx);
     }
     optimizer.set_step_count(header.step);
     loaded.optimizer = std::move(optimizer);
   } else if (mode == LoadMode::Resume && parsed_adamw) {
-    loaded.adamw = resume_adamw(loaded.model.parameters(), *parsed_adamw, header.step);
+    loaded.adamw = resume_adamw(reader, loaded.model.parameters(), *parsed_adamw, header.step,
+                                staging, ctx);
   }
   ctx.synchronize();
   return loaded;

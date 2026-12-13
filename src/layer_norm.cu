@@ -132,13 +132,11 @@ LayerNorm::LayerNorm(Context& ctx, int normalized_shape, float eps)
       normalized_shape_(normalized_shape),
       eps_(eps),
       weight_(require_layer_norm(ctx, normalized_shape, eps), {normalized_shape}),
-      grad_weight_(ctx, {normalized_shape}),
+      grad_weight_(Tensor::lazy_zero(ctx, {normalized_shape})),
       bias_(ctx, {normalized_shape}),
-      grad_bias_(ctx, {normalized_shape}) {
+      grad_bias_(Tensor::lazy_zero(ctx, {normalized_shape})) {
   weight_.fill(1.f);
   bias_.zero();
-  grad_weight_.zero();
-  grad_bias_.zero();
 }
 
 std::vector<NamedParam> LayerNorm::parameters() const {

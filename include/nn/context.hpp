@@ -2,6 +2,7 @@
 
 #include "nn/dtype.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,6 +12,11 @@ namespace nn {
 struct DeviceInfo {
   int index;
   std::string name;
+};
+
+struct MemoryInfo {
+  size_t free_bytes = 0;
+  size_t total_bytes = 0;
 };
 
 // Visible CUDA devices. Context() leaves the current device alone.
@@ -41,6 +47,37 @@ class Context {
   // checkpoints stay Float32. The default is BFloat16.
   void set_activation_dtype(DType dtype);
   DType activation_dtype() const;
+
+  // GPU-first, CPU-second memory budget and automatic layer splitting.
+  MemoryInfo cuda_memory_info() const;
+  // Live CUDA bytes allocated by Tensors and scratch arenas on this Context.
+  size_t cuda_allocated_bytes() const;
+  // Bytes available for placing new CUDA layer weights/state after reserve and limit.
+  size_t available_cuda_bytes() const;
+
+  // Optional explicit cap on CUDA bytes for this Context (0 = unlimited, use free - reserve).
+  void set_cuda_memory_limit(size_t bytes);
+  size_t cuda_memory_limit() const;
+
+  // Headroom kept free on the GPU for activations, KV cache, cuBLAS/cuDNN workspace, and driver.
+  void set_cuda_memory_reserve(size_t bytes);
+  size_t cuda_memory_reserve() const;
+
+  // Enable/disable automatic GPU-first, CPU-second splitting during build and load. Default: true.
+  void set_auto_split(bool enabled);
+  bool auto_split() const;
+
+  // Optional explicit CUDA trunk layer count override (-1 = auto, >= 0 = fixed CUDA layers).
+  void set_cuda_layers_override(int count);
+  int cuda_layers_override() const;
+
+  // When true, auto-split budgets for training (weights + gradients + AdamW moments + activations)
+  // rather than inference (weights + KV cache). Default: false.
+  void set_training_budget(bool enabled);
+  bool training_budget() const;
+
+  // Releases cached CUDA and CPU scratch arena buffers.
+  void release_scratch();
 
  private:
   void open_handles();

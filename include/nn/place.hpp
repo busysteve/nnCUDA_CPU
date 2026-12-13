@@ -15,4 +15,19 @@ Place active_place();
 Context& active_context();
 void bind_device(Context& ctx, Place place);
 
+// Default place for newly constructed tensors and CPU-capable layers on this thread.
+Place default_place();
+
+// Temporarily overrides default_place() on the current thread.
+class ScopedPlace {
+ public:
+  explicit ScopedPlace(Place place);
+  ~ScopedPlace();
+  ScopedPlace(const ScopedPlace&) = delete;
+  ScopedPlace& operator=(const ScopedPlace&) = delete;
+
+ private:
+  Place previous_;
+};
+
 }  // namespace nn

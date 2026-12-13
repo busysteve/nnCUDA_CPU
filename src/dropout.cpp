@@ -84,4 +84,14 @@ const Tensor& Dropout::backward(const Tensor& grad_output) {
   return *grad_input_;
 }
 
+void Dropout::set_place(Place place) {
+  if (place_ == place) return;
+  Layer::set_place(place);
+  mask_.reset();
+  output_.reset();
+  grad_input_.reset();
+  has_forward_ = false;
+  dropped_ = false;
+}
+
 }  // namespace nn

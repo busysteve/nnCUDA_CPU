@@ -38,7 +38,7 @@ class Layer {
   virtual bool cpu_supported() const { return true; }
 
  protected:
-  Place place_ = Place::Cuda;
+  Place place_ = default_place();
 
  private:
   std::string name_;

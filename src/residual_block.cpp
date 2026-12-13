@@ -37,6 +37,8 @@ void append_buffers(std::vector<NamedBuffer>& out, const Layer& layer, const std
 ResidualBlock::ResidualBlock(Context& ctx, int in_channels, int out_channels, int stride,
                              std::mt19937& rng)
     : ctx_(&ctx), project_(stride != 1 || in_channels != out_channels), impl_(std::make_unique<Impl>()) {
+  place_ = Place::Cuda;
+  ScopedPlace cuda_guard(Place::Cuda);
   if (in_channels < 1 || out_channels < 1 || stride < 1) throw Error("ResidualBlock size");
   conv1_ = std::make_unique<Conv2d>(ctx, in_channels, out_channels, 3, stride, 1, false, rng);
   bn1_ = std::make_unique<BatchNorm2d>(ctx, out_channels);
