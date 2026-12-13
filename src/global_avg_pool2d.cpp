@@ -1,0 +1,101 @@
+#include "nn/layers/global_avg_pool2d.hpp"
+
+#include "activate.hpp"
+#include "context_impl.hpp"
+#include "descriptors.hpp"
+#include "ensure.hpp"
+#include "nn/error.hpp"
+
+namespace nn {
+
+struct GlobalAvgPool2d::Impl {
+  TensorDesc x_desc;
+  TensorDesc y_desc;
+  PoolDesc pool;
+};
+
+GlobalAvgPool2d::GlobalAvgPool2d(Context& ctx) : ctx_(&ctx), impl_(std::make_unique<Impl>()) {}
+
+GlobalAvgPool2d::~GlobalAvgPool2d() = default;
+
+std::vector<NamedParam> GlobalAvgPool2d::parameters() const { return {}; }
+
+void GlobalAvgPool2d::zero_grad() {}
+
+const Tensor& GlobalAvgPool2d::forward(const Tensor& input) {
+
+  bind_device(*ctx_, place_);
+  if (input.rank() != 4) throw Error("GlobalAvgPool2d input rank");
+  const int n = input.shape()[0];
+  const int c = input.shape()[1];
+  const int h = input.shape()[2];
+  const int w = input.shape()[3];
+  impl_->pool.set_global_avg(h, w);
+  impl_->x_desc.set4(n, c, h, w);
+  impl_->y_desc.set4(n, c, 1, 1);
+  int on = 0, oc = 0, oh = 0, ow = 0;
+  check_cudnn(cudnnGetPooling2dForwardOutputDim(impl_->pool.raw, impl_->x_desc.raw, &on, &oc, &oh, &ow),
+              "cudnnGetPooling2dForwardOutputDim");
+  if (on != n || oc != c || oh != 1 || ow != 1) throw Error("GlobalAvgPool2d output dim mismatch");
+  ensure_activation(cache_x_, *ctx_, input.shape());
+  ensure_activation(output_, *ctx_, {n, c, 1, 1});
+  ensure_activation(cache_y_, *ctx_, output_->shape());
+  const float one = 1.f;
+  const float zero = 0.f;
+  if (output_->dtype() == DType::BFloat16) {
+    arena_reset(*ctx_);
+    float* x = stage_f32(*ctx_, input);
+    float* y = arena_f32(*ctx_, output_->numel());
+    check_cudnn(cudnnPoolingForward(cudnn_of(*ctx_), impl_->pool.raw, &one, impl_->x_desc.raw, x,
+                                    &zero, impl_->y_desc.raw, y),
+                "cudnnPoolingForward");
+    keep_f32(*ctx_, *cache_x_, x);
+    keep_f32(*ctx_, *output_, y);
+    keep_f32(*ctx_, *cache_y_, y);
+    return *output_;
+  }
+  cache_x_->copy_from(input);
+  check_cudnn(cudnnPoolingForward(cudnn_of(*ctx_), impl_->pool.raw, &one, impl_->x_desc.raw,
+                                  input.data(), &zero, impl_->y_desc.raw, output_->data()),
+              "cudnnPoolingForward");
+  cache_y_->copy_from(*output_);
+  return *output_;
+}
+
+const Tensor& GlobalAvgPool2d::backward(const Tensor& grad_output) {
+
+  bind_device(*ctx_, place_);
+  if (!cache_x_ || !cache_y_ || grad_output.shape() != cache_y_->shape()) {
+    throw Error("GlobalAvgPool2d backward shape");
+  }
+  ensure_activation(grad_input_, *ctx_, cache_x_->shape());
+  const float one = 1.f;
+  const float zero = 0.f;
+  if (grad_input_->dtype() == DType::BFloat16) {
+    arena_reset(*ctx_);
+    float* y = stage_f32(*ctx_, *cache_y_);
+    float* dy = stage_f32(*ctx_, grad_output);
+    float* x = stage_f32(*ctx_, *cache_x_);
+    float* dx = arena_f32(*ctx_, grad_input_->numel());
+    check_cudnn(cudnnPoolingBackward(cudnn_of(*ctx_), impl_->pool.raw, &one, impl_->y_desc.raw, y,
+                                     impl_->y_desc.raw, dy, impl_->x_desc.raw, x, &zero,
+                                     impl_->x_desc.raw, dx),
+                "cudnnPoolingBackward");
+    keep_f32(*ctx_, *grad_input_, dx);
+    return *grad_input_;
+  }
+  check_cudnn(cudnnPoolingBackward(cudnn_of(*ctx_), impl_->pool.raw, &one, impl_->y_desc.raw,
+                                   cache_y_->data(), impl_->y_desc.raw, grad_output.data(),
+                                   impl_->x_desc.raw, cache_x_->data(), &zero, impl_->x_desc.raw,
+                                   grad_input_->data()),
+              "cudnnPoolingBackward");
+  return *grad_input_;
+}
+
+
+void GlobalAvgPool2d::set_place(Place place) {
+  if (place == Place::Cpu) throw Error("cpu place");
+  Layer::set_place(place);
+}
+
+}  // namespace nn
